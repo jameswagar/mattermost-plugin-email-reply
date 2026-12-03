@@ -3,11 +3,9 @@ package mailermost
 import (
 	"fmt"
 	"io/ioutil"
-	"mime/quotedprintable"
 	"net/mail"
 	"regexp"
 	"sort"
-	"strings"
 	"time"
 
 	imap "github.com/emersion/go-imap"
@@ -15,10 +13,11 @@ import (
 	"github.com/mattermost/mattermost-server/v5/model"
 	"github.com/mattermost/mattermost-server/v5/plugin"
 	"github.com/pkg/errors"
+
+	"github.com/mattermost/mattermost-plugin-email-reply/server/mailermost/reply"
 )
 
 const (
-	emailStartEnd                  string = "\r\n\r\n"
 	postIDUrlRe                    string = `https?:\/\/.*\/pl\/[a-z0-9]{26}`
 	emailLineEndingRe              string = `=\r\n`
 	mailboxName                    string = "INBOX"
@@ -142,7 +141,7 @@ func (p *Poller) processEmail(msg *imap.Message, section *imap.BodySectionName, 
 
 	fromAddress := msg.Envelope.From[0].MailboxName + "@" + msg.Envelope.From[0].HostName
 
-	messageText := p.extractMessage(string(body))
+	messageText := reply.ExtractText(m.Header, body)
 	if len(messageText) == 0 {
 		p.api.LogError(fmt.Sprintf("email %s has no message text", messageID))
 		p.deleteMessage(c, seqset, messageID)
@@ -160,6 +159,10 @@ func (p *Poller) processEmail(msg *imap.Message, section *imap.BodySectionName, 
 	}
 
 	postID, err := p.postIDFromEmailBody(string(body))
+	if errors.Is(err, errNoPostID) {
+		// The link can sit inside a base64 part, which a search of the raw body cannot see.
+		postID, err = p.postIDFromEmailBody(reply.SearchText(m.Header, body))
+	}
 	if err != nil {
 		var rBatchErr *replyToBatchError
 		if errors.As(err, &rBatchErr) {
@@ -262,6 +265,9 @@ func (p *Poller) deleteMessage(c *client.Client, seqset *imap.SeqSet, messageID 
 	}
 }
 
+// errNoPostID reports an email that contains no link to a post.
+var errNoPostID = errors.New("no link to a post found in the email")
+
 func (p *Poller) postIDFromEmailBody(emailBody string) (string, error) {
 	var postID string
 
@@ -274,6 +280,10 @@ func (p *Poller) postIDFromEmailBody(emailBody string) (string, error) {
 		return "", &replyToBatchError{Message: "It appears as if you attempted to reply to a batched notification email, which is not supported. Your reply was not posted to Mattermost."}
 	}
 
+	if len(matches) == 0 {
+		return "", errNoPostID
+	}
+
 	match := matches[0]
 	postID = match[len(match)-26:]
 	if !model.IsValidId(postID) {
@@ -281,25 +291,4 @@ func (p *Poller) postIDFromEmailBody(emailBody string) (string, error) {
 	}
 
 	return postID, nil
-}
-
-func (p *Poller) extractMessage(body string) string {
-	bodyWithoutHeaders := body
-
-	firstIdx := strings.Index(body, emailStartEnd)
-	if firstIdx != -1 {
-		bodyWithoutHeaders = body[firstIdx+4:]
-	}
-
-	lastIdx := strings.Index(bodyWithoutHeaders, emailStartEnd)
-	cleanBody := bodyWithoutHeaders
-	if lastIdx != -1 {
-		cleanBody = bodyWithoutHeaders[:lastIdx]
-	}
-
-	reader := strings.NewReader(cleanBody)
-	quotedprintableReader := quotedprintable.NewReader(reader)
-	message, _ := ioutil.ReadAll(quotedprintableReader)
-
-	return strings.TrimSpace(string(message))
 }
